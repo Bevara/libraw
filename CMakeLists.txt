@@ -8,6 +8,8 @@ add_definitions(-fpic)
 SET(LIBRAW_SRC
         ${CMAKE_CURRENT_SOURCE_DIR}/reframe_raw.c
         ${CMAKE_CURRENT_SOURCE_DIR}/dec_raw.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/raw_meta.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/raw_stream.cpp
 )
 
 # No libc++/libc++abi here: the C++ runtime comes from the solver, for the

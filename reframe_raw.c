@@ -7,8 +7,10 @@
  */
 
 #include <gpac/filters.h>
+#include <stdlib.h>
 #include <string.h>
 #include "libraw/libraw.h"
+#include "raw_meta.h"
 
 typedef struct
 {
@@ -117,15 +119,19 @@ static GF_Err rfraw_process(GF_Filter *filter)
 	if (!ctx->opid || !ctx->codec_id)
 	{
 		u32 w = 0, h = 0;
+		RawMeta meta;
+		char *metadata;
 		libraw_data_t *raw = libraw_init(0);
 		if (!raw)
 			return GF_OUT_OF_MEM;
+		raw_meta_listen(raw, &meta);
 
 		int ret = libraw_open_buffer(raw, data, size);
 		if (ret != LIBRAW_SUCCESS)
 		{
 			GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[RAW] libraw_open_buffer failed: %s\n", libraw_strerror(ret)));
 			libraw_close(raw);
+			raw_meta_free(&meta);
 			return GF_NON_COMPLIANT_BITSTREAM;
 		}
 
@@ -137,6 +143,7 @@ static GF_Err rfraw_process(GF_Filter *filter)
 		if (!ctx->opid)
 		{
 			libraw_close(raw);
+			raw_meta_free(&meta);
 			gf_filter_pid_drop_packet(ctx->ipid);
 			return GF_SERVICE_ERROR;
 		}
@@ -158,6 +165,14 @@ static GF_Err rfraw_process(GF_Filter *filter)
 
 		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_NB_FRAMES, &PROP_UINT(1));
 		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PLAYBACK_MODE, &PROP_UINT(GF_PLAYBACK_MODE_FASTFORWARD));
+
+		/* for the page: the EXIF of the file, see meta_json.h */
+		metadata = raw_metadata(raw, &meta);
+		if (metadata)
+		{
+			gf_filter_pid_set_property_str(ctx->opid, "Metadata", &PROP_STRING(metadata));
+			free(metadata);
+		}
 
 		libraw_close(raw);
 	}

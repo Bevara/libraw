@@ -1,6 +1,45 @@
 # Libraw
 This filter decodes Raw images through libraw library.
 
+## Metadata
+
+The EXIF fields of the file go to the page before the picture is decoded:
+the output pid of `rfraw` carries a string property, `Metadata`, a JSON
+object that `metadata()` of the universal tags returns (solvers
+mm_solver_minimal_1.0.4 and mm_solver_1.0.11 onwards; older ones ignore the
+property):
+
+```json
+{ "common": { "title": "...", "author": "...", "date": "2026-12-21T10:20:30.125+01:00",
+              "orientation": 6, "make": "Bevara", "model": "Imaginaire 1",
+              "width": 48, "height": 64, "contents": 1 },
+  "exif":   { "ExposureTime": 0.004, "FNumber": 2.8, "PhotographicSensitivity": 400,
+              "LensModel": "...", "GPSLatitude": [48, 51, 29.5], ... },
+  "blobs":  [ { "name": "exif/MakerNote", "size": 125070 }, { "name": "xmp", "size": 1456 } ] }
+```
+
+- `exif` has the fields of the file as LibRaw meets them (its EXIF callback),
+  read from the file rather than taken from what LibRaw keeps, under the
+  names of Exif 2.32: the TIFF fields of the first IFD, the Exif IFD and the
+  GPS IFD (`raw_meta.c` lists them). Rationals are numbers; one over 0,
+  which EXIF uses for "unknown", is left out, or `null` in a list. Blank text
+  is left out. A field met twice (previews repeat the EXIF) counts once.
+- The maker notes, XMP, IPTC and ICC profile are not given: `blobs` lists
+  them by name and size, as any value over 1 KB.
+- `common`: title from ImageDescription, author from Artist, date from
+  DateTimeOriginal with SubSecTimeOriginal and OffsetTimeOriginal when the
+  file has them, orientation as in EXIF (1 to 8), make and model (else the
+  names LibRaw gives the camera), width and height of the developed picture
+  as shown, rotated, and `contents`, the number of raw pictures in the file.
+
+Checked against Pillow 10.4.0 (its TIFF/EXIF parser, which shares nothing
+with LibRaw) on the fourteen RAW files of `test_signals` - Canon CR2 and DNG,
+Nikon NEF, Sony ARW, Pentax PEF, Panasonic RW2, Leica DNG and RAW,
+Hasselblad 3FR - and on `RAW/meta_gps.dng`, written by
+`test_signals/tools/gen_raw_metadata_sample.py` with a position, a lens, a
+time zone and text in UTF-8: the same fields and values. The width and
+height are those of the decoded pictures of `test-player/libraw.js`.
+
 ## Requirements
 
 [CMake](https://cmake.org/) is used as a build system. To install it, follow
