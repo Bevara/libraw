@@ -9,9 +9,13 @@
 #include <gpac/filters.h>
 #include <string.h>
 #include "libraw/libraw.h"
+#include "raw_meta.h"
 
 typedef struct
 {
+	/* the argument: the content to decode, as for rfraw */
+	u32 item;
+
 	GF_FilterPid *ipid, *opid;
 
 	Bool is_playing;
@@ -63,6 +67,42 @@ static GF_Err rawdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is
 	return GF_OK;
 }
 
+/* A preview that is not compressed, as 8-bit RGB: the output has no path to
+ * the page for grey pictures. NULL if it is not one. */
+static u8 *rawdec_preview(libraw_data_t *raw, int rank, u32 *width, u32 *height)
+{
+	int errc = 0;
+	size_t i, n;
+	u8 *rgb = NULL;
+	libraw_processed_image_t *img;
+
+	errc = libraw_unpack_thumb_ex(raw, rank);
+	if (errc != LIBRAW_SUCCESS)
+	{
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[RAW] no preview %d: %s\n", rank + 1, libraw_strerror(errc)));
+		return NULL;
+	}
+	img = libraw_dcraw_make_mem_thumb(raw, &errc);
+	if (img && img->type == LIBRAW_IMAGE_BITMAP && (img->colors == 1 || img->colors == 3) && (img->bits == 8 || img->bits == 16))
+	{
+		n = (size_t)img->width * img->height;
+		if (n && img->data_size >= n * img->colors * (img->bits / 8))
+			rgb = (u8 *)malloc(n * 3);
+		for (i = 0; rgb && i < n * 3; i++)
+		{
+			const size_t from = img->colors == 1 ? i / 3 : i;
+			rgb[i] = img->bits == 8 ? img->data[from] : (u8)(((const u16 *)img->data)[from] >> 8);
+		}
+		*width = img->width;
+		*height = img->height;
+	}
+	if (!rgb)
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[RAW] preview %d is in a format this filter does not decode\n", rank + 1));
+	if (img)
+		libraw_dcraw_clear_mem(img);
+	return rgb;
+}
+
 static GF_Err rawdec_process(GF_Filter *filter)
 {
 	GF_FilterPacket *pck, *dst_pck;
@@ -98,6 +138,10 @@ static GF_Err rawdec_process(GF_Filter *filter)
 		return GF_OUT_OF_MEM;
 	}
 
+	/* one of the pictures of a file that has several; LibRaw takes its last
+	 * one for a number too high, which the previews have */
+	if (ctx->item > 1)
+		raw->rawparams.shot_select = ctx->item - 1;
 	ret = libraw_open_buffer(raw, data, size);
 	if (ret != LIBRAW_SUCCESS)
 	{
@@ -105,6 +149,33 @@ static GF_Err rawdec_process(GF_Filter *filter)
 		libraw_close(raw);
 		gf_filter_pid_drop_packet(ctx->ipid);
 		return GF_NON_COMPLIANT_BITSTREAM;
+	}
+
+	raw_check_previews(raw, data, size);
+	if (ctx->item > raw_pictures(raw))
+	{
+		u32 width = 0, height = 0;
+		u8 *rgb = rawdec_preview(raw, (int)(ctx->item - 1 - raw_pictures(raw)), &width, &height);
+		libraw_close(raw);
+		if (!rgb)
+		{
+			gf_filter_pid_drop_packet(ctx->ipid);
+			return GF_NOT_SUPPORTED;
+		}
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PIXFMT, &PROP_UINT(GF_PIXEL_RGB));
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_WIDTH, &PROP_UINT(width));
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_HEIGHT, &PROP_UINT(height));
+		dst_pck = gf_filter_pck_new_alloc(ctx->opid, width * height * 3, &output);
+		if (dst_pck)
+		{
+			memcpy(output, rgb, (size_t)width * height * 3);
+			gf_filter_pck_merge_properties(pck, dst_pck);
+			gf_filter_pck_set_dependency_flags(dst_pck, 0);
+			gf_filter_pck_send(dst_pck);
+		}
+		free(rgb);
+		gf_filter_pid_drop_packet(ctx->ipid);
+		return dst_pck ? GF_OK : GF_OUT_OF_MEM;
 	}
 
 	raw->params.output_bps = 8;
@@ -177,11 +248,18 @@ static const GF_FilterCapability RAWDecCaps[] =
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_RAW),
 };
 
+#define OFFS(_n) #_n, offsetof(GF_RAWDecCtx, _n)
+static const GF_FilterArgs RAWDecArgs[] =
+	{
+		{OFFS(item), "the content to decode, from 1: the pictures, then the previews; 0 for the first picture", GF_PROP_UINT, "0", NULL, 0},
+		{0}};
+
 GF_FilterRegister RAWDecoderRegister = {
 	.name = "rawdec",
 	GF_FS_SET_DESCRIPTION("Camera RAW image decoder")
 		GF_FS_SET_HELP("This filter decodes camera RAW images (CR2, NEF, ARW, DNG, ORF, RAF, RW2, ...) using LibRaw.")
 			.private_size = sizeof(GF_RAWDecCtx),
+	.args = RAWDecArgs,
 	SETCAPS(RAWDecCaps),
 	.configure_pid = rawdec_configure_pid,
 	.process = rawdec_process,

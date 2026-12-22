@@ -306,8 +306,131 @@ static void put_date(JSONText *j, const RawMeta *m)
 	json_string(j, out, strlen(out), 0);
 }
 
-char *raw_metadata(libraw_data_t *raw, RawMeta *m)
+void raw_check_previews(libraw_data_t *raw, const unsigned char *data, size_t size)
 {
+	libraw_thumbnail_list_t *list = &raw->thumbs_list;
+	int i, kept = 0;
+	for (i = 0; i < list->thumbcount && i < LIBRAW_THUMBNAIL_MAXCOUNT; i++)
+	{
+		libraw_thumbnail_item_t t = list->thumblist[i];
+		const unsigned long long bitmap = 3ULL * t.twidth * t.theight;
+		if (t.toffset <= 0 || (unsigned long long)t.toffset + 4 > size || t.tformat == LIBRAW_INTERNAL_THUMBNAIL_DNG_YCBCR)
+			continue;
+		/* the first byte of a JPEG is wrong in some Canon files, as LibRaw knows */
+		if (t.tformat == LIBRAW_INTERNAL_THUMBNAIL_JPEG && (data[t.toffset + 1] != 0xD8 || data[t.toffset + 2] != 0xFF))
+		{
+			/* the small RGB picture of a CR2, which its tags say is JPEG */
+			if (!bitmap || t.tlength != bitmap)
+				continue;
+			t.tformat = LIBRAW_INTERNAL_THUMBNAIL_PPM;
+		}
+		list->thumblist[kept++] = t;
+	}
+	list->thumbcount = kept;
+}
+
+unsigned int raw_pictures(const libraw_data_t *raw)
+{
+	return raw->idata.raw_count ? raw->idata.raw_count : 1;
+}
+
+unsigned int raw_contents(const libraw_data_t *raw)
+{
+	const int previews = raw->thumbs_list.thumbcount;
+	return raw_pictures(raw) + (previews > 0 ? (unsigned int)previews : 0);
+}
+
+int raw_jpeg_size(const unsigned char *data, size_t size, unsigned int *width, unsigned int *height)
+{
+	size_t at = 2;
+	if (size < 4 || data[1] != 0xD8)
+		return 0;
+	while (at + 9 <= size && data[at] == 0xFF)
+	{
+		const unsigned int marker = data[at + 1];
+		if (marker == 0xFF)   /* fill byte */
+		{
+			at++;
+			continue;
+		}
+		/* the frame headers, SOF0 to SOF15, but for DHT, JPG and DAC */
+		if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC)
+		{
+			*height = get16(data + at + 5, 1);
+			*width = get16(data + at + 7, 1);
+			return *width && *height;
+		}
+		at += 2 + get16(data + at + 2, 1);
+	}
+	return 0;
+}
+
+/* The size of a preview, as it is stored. */
+static void preview_size(const libraw_thumbnail_item_t *t, const unsigned char *data, size_t size, unsigned int *width, unsigned int *height)
+{
+	*width = t->twidth;
+	*height = t->theight;
+	/* LibRaw takes the size of a JPEG from tags that may be missing */
+	if (t->tformat == LIBRAW_INTERNAL_THUMBNAIL_JPEG && t->toffset > 0 && (unsigned long long)t->toffset < size)
+		raw_jpeg_size(data + t->toffset, size - (size_t)t->toffset, width, height);
+}
+
+static void put_size(JSONText *j, unsigned int width, unsigned int height)
+{
+	if (!width || !height)
+		return;
+	json_key(j, "width");
+	json_number(j, width);
+	json_key(j, "height");
+	json_number(j, height);
+}
+
+/* "contents", see json_contents(). A preview that another module has to decode
+ * tells its format. It is given as it is stored, and tells how to turn it. */
+static void put_contents(JSONText *j, const libraw_data_t *raw, unsigned int item, const unsigned char *data, size_t size)
+{
+	const unsigned int pictures = raw_pictures(raw), count = raw_contents(raw);
+	unsigned int i;
+
+	json_contents(j, "image", count, item, 1);
+	json_key(j, "list");
+	json_put(j, "[");
+	for (i = 0; i < count; i++)
+	{
+		json_comma(j);
+		json_put(j, "{");
+		if (i < pictures)
+			put_size(j, raw->sizes.iwidth, raw->sizes.iheight);
+		else
+		{
+			const libraw_thumbnail_item_t *t = &raw->thumbs_list.thumblist[i - pictures];
+			const char *format = t->tformat == LIBRAW_INTERNAL_THUMBNAIL_JPEG ? "jpeg" : t->tformat == LIBRAW_INTERNAL_THUMBNAIL_JPEGXL ? "jpegxl" : NULL;
+			/* LibRaw's codes for a half turn and the two quarter turns */
+			const int orientation = t->tflip == 3 ? 3 : t->tflip == 5 ? 8 : t->tflip == 6 ? 6 : 1;
+			unsigned int width, height;
+			json_key(j, "kind");
+			json_string(j, "preview", 7, 0);
+			preview_size(t, data, size, &width, &height);
+			put_size(j, width, height);
+			if (format)
+			{
+				json_key(j, "format");
+				json_string(j, format, strlen(format), 0);
+			}
+			if (orientation != 1)
+			{
+				json_key(j, "orientation");
+				json_number(j, orientation);
+			}
+		}
+		json_put(j, "}");
+	}
+	json_put(j, "]}");
+}
+
+char *raw_metadata(libraw_data_t *raw, RawMeta *m, unsigned int item, const unsigned char *data, size_t size)
+{
+	const unsigned int pictures = raw_pictures(raw);
 	JSONText all;
 	unsigned int i;
 	int has_xmp = 0, has_icc = 0;
@@ -337,14 +460,17 @@ char *raw_metadata(libraw_data_t *raw, RawMeta *m)
 	 * LibRaw knows */
 	put_common_text(&all, "make", m->make[0] ? m->make : raw->idata.make);
 	put_common_text(&all, "model", m->model[0] ? m->model : raw->idata.model);
-	/* the developed picture, upright */
-	if (libraw_adjust_sizes_info_only(raw) == LIBRAW_SUCCESS && raw->sizes.iwidth && raw->sizes.iheight)
+	/* the developed picture, upright, or the preview, as it is stored */
+	if (libraw_adjust_sizes_info_only(raw) != LIBRAW_SUCCESS)
+		raw->sizes.iwidth = raw->sizes.iheight = 0;
+	if (item > pictures && item <= raw_contents(raw))
 	{
-		json_key(&all, "width");
-		json_number(&all, raw->sizes.iwidth);
-		json_key(&all, "height");
-		json_number(&all, raw->sizes.iheight);
+		unsigned int width, height;
+		preview_size(&raw->thumbs_list.thumblist[item - 1 - pictures], data, size, &width, &height);
+		put_size(&all, width, height);
 	}
+	else if (item)
+		put_size(&all, raw->sizes.iwidth, raw->sizes.iheight);
 	if (raw->idata.raw_count)
 	{
 		json_key(&all, "contents");
@@ -363,6 +489,7 @@ char *raw_metadata(libraw_data_t *raw, RawMeta *m)
 		json_bytes(&all, m->blobs.text, m->blobs.len);
 		json_put(&all, "]");
 	}
+	put_contents(&all, raw, item, data, size);
 	json_put(&all, "}");
 	if (m->exif.failed || m->blobs.failed || all.failed)
 		json_free(&all);

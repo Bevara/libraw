@@ -14,6 +14,10 @@
 
 typedef struct
 {
+	/* the argument: the content to output, from 1 (raw_contents()); 0 for the
+	 * default, the picture */
+	u32 item;
+
 	// only one input pid declared
 	GF_FilterPid *ipid;
 	// only one output pid declared
@@ -94,13 +98,34 @@ static Bool rfraw_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 	return GF_TRUE;
 }
 
+/* The JPEG preview of that rank, as it is in the file, to free(). */
+static u8 *rfraw_jpeg_preview(libraw_data_t *raw, int rank, u32 *size)
+{
+	const int ret = libraw_unpack_thumb_ex(raw, rank);
+	u8 *jpeg;
+	if (ret != LIBRAW_SUCCESS || raw->thumbnail.tformat != LIBRAW_THUMBNAIL_JPEG || !raw->thumbnail.thumb || !raw->thumbnail.tlength)
+	{
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[RAW] no preview %d: %s\n", rank + 1, libraw_strerror(ret)));
+		return NULL;
+	}
+	*size = raw->thumbnail.tlength;
+	jpeg = (u8 *)malloc(*size);
+	if (jpeg)
+	{
+		memcpy(jpeg, raw->thumbnail.thumb, *size);
+		jpeg[0] = 0xFF;   /* see raw_check_previews() */
+	}
+	return jpeg;
+}
+
 static GF_Err rfraw_process(GF_Filter *filter)
 {
 	GF_ReframeRawCtx *ctx = gf_filter_get_udta(filter);
 	GF_FilterPacket *pck, *dst_pck;
 	GF_Err e;
-	u8 *data;
-	u32 size;
+	u8 *data, *jpeg = NULL;
+	u32 size, jpeg_size = 0;
+	Bool nothing = GF_FALSE;
 
 	pck = gf_filter_pid_get_packet(ctx->ipid);
 	if (!pck)
@@ -121,6 +146,7 @@ static GF_Err rfraw_process(GF_Filter *filter)
 		u32 w = 0, h = 0;
 		RawMeta meta;
 		char *metadata;
+		u32 item = ctx->item ? ctx->item : 1, pictures;
 		libraw_data_t *raw = libraw_init(0);
 		if (!raw)
 			return GF_OUT_OF_MEM;
@@ -138,12 +164,32 @@ static GF_Err rfraw_process(GF_Filter *filter)
 		w = raw->sizes.width;
 		h = raw->sizes.height;
 
+		/* A picture and a preview without compression go to rawdec, which
+		 * reads the file again. A JPEG preview goes to a JPEG decoder. */
 		ctx->codec_id = GF_4CC('R', 'A', 'W', 'I');
+		raw_check_previews(raw, data, size);
+		pictures = raw_pictures(raw);
+		if (item > raw_contents(raw))
+		{
+			GF_LOG(GF_LOG_WARNING, GF_LOG_CODEC, ("[RAW] no content %u: the file has %u\n", item, raw_contents(raw)));
+			item = 0;
+			nothing = GF_TRUE;
+		}
+		else if (item > pictures && raw->thumbs_list.thumblist[item - 1 - pictures].tformat == LIBRAW_INTERNAL_THUMBNAIL_JPEG)
+		{
+			jpeg = rfraw_jpeg_preview(raw, (int)(item - 1 - pictures), &jpeg_size);
+			nothing = !jpeg;
+			ctx->codec_id = GF_CODECID_JPEG;
+			w = h = 0;
+			if (jpeg)
+				raw_jpeg_size(jpeg, jpeg_size, &w, &h);
+		}
 		ctx->opid = gf_filter_pid_new(filter);
 		if (!ctx->opid)
 		{
 			libraw_close(raw);
 			raw_meta_free(&meta);
+			free(jpeg);
 			gf_filter_pid_drop_packet(ctx->ipid);
 			return GF_SERVICE_ERROR;
 		}
@@ -167,7 +213,7 @@ static GF_Err rfraw_process(GF_Filter *filter)
 		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_PLAYBACK_MODE, &PROP_UINT(GF_PLAYBACK_MODE_FASTFORWARD));
 
 		/* for the page: the EXIF of the file, see meta_json.h */
-		metadata = raw_metadata(raw, &meta);
+		metadata = raw_metadata(raw, &meta, item, data, size);
 		if (metadata)
 		{
 			gf_filter_pid_set_property_str(ctx->opid, "Metadata", &PROP_STRING(metadata));
@@ -177,10 +223,27 @@ static GF_Err rfraw_process(GF_Filter *filter)
 		libraw_close(raw);
 	}
 
+	/* no picture, and the page is told what there is */
+	if (nothing)
+	{
+		gf_filter_pid_drop_packet(ctx->ipid);
+		gf_filter_pid_set_eos(ctx->opid);
+		return GF_EOS;
+	}
+
 	e = GF_OK;
 	u32 start_offset = 0;
 
-	dst_pck = gf_filter_pck_new_ref(ctx->opid, start_offset, size - start_offset, pck);
+	if (jpeg)
+	{
+		u8 *output;
+		dst_pck = gf_filter_pck_new_alloc(ctx->opid, jpeg_size, &output);
+		if (dst_pck)
+			memcpy(output, jpeg, jpeg_size);
+		free(jpeg);
+	}
+	else
+		dst_pck = gf_filter_pck_new_ref(ctx->opid, start_offset, size - start_offset, pck);
 	if (!dst_pck)
 		return GF_OUT_OF_MEM;
 
@@ -233,13 +296,21 @@ static const GF_FilterCapability ReframeRawCaps[] =
 		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "image/x-raw|image/x-canon-cr2|image/x-nikon-nef|image/x-sony-arw|image/x-adobe-dng|image/x-panasonic-rw2|image/x-olympus-orf|image/x-fuji-raf"),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_VISUAL),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_4CC('R', 'A', 'W', 'I')),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_JPEG),
 };
+
+#define OFFS(_n) #_n, offsetof(GF_ReframeRawCtx, _n)
+static const GF_FilterArgs ReframeRawArgs[] =
+	{
+		{OFFS(item), "the content to output, from 1: the pictures, then the previews; 0 for the first picture", GF_PROP_UINT, "0", NULL, 0},
+		{0}};
 
 GF_FilterRegister ReframeRawRegister = {
 	.name = "rfraw",
 	GF_FS_SET_DESCRIPTION("Camera RAW image reframer")
 		GF_FS_SET_HELP("This filter parses camera RAW image files/data (via LibRaw) and outputs corresponding visual PID and frames.\n")
 			.private_size = sizeof(GF_ReframeRawCtx),
+	.args = ReframeRawArgs,
 	SETCAPS(ReframeRawCaps),
 	.configure_pid = rfraw_configure_pid,
 	.probe_data = rfraw_probe_data,

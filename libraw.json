@@ -1,12 +1,20 @@
 {
     "name": "libraw",
-    "version": "1.0.11",
+    "version": "1.0.12",
     "description": "Camera RAW image decoder",
     "filters": [
         "rawdec",
         "rfraw"
     ],
-    "help": "This filter decodes camera RAW images (CR2, NEF, ARW, DNG, ORF, RAF, RW2, ...) using LibRaw.",
+    "help": "This filter decodes camera RAW images (CR2, NEF, ARW, DNG, ORF, RAF, RW2, ...) using LibRaw. The previews in the files can be chosen too; those in JPEG need a JPEG decoder, such as libjpeg_1.",
+    "arguments": {
+        "item": {
+            "type": "uint",
+            "min": 1,
+            "filters": ["rfraw", "rawdec"],
+            "help": "what to show, from 1: the picture, then the previews"
+        }
+    },
     "support": [
         "image"
     ],
@@ -52,7 +60,8 @@
         "mm_solver_1.0.8",
         "mm_solver_1.0.9",
         "mm_solver_1.0.10",
-        "mm_solver_1.0.11"
+        "mm_solver_1.0.11",
+        "mm_solver_1.0.14"
     ],
     "runtime": {
         "rawdec": {

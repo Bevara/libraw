@@ -40,6 +40,14 @@ Hasselblad 3FR - and on `RAW/meta_gps.dng`, written by
 time zone and text in UTF-8: the same fields and values. The width and
 height are those of the decoded pictures of `test-player/libraw.js`.
 
+## Contents, and choosing one
+
+The contents of a file are its picture - pictures, for the few cameras that take several at once -, then the previews the camera put in it, 8 at most. The list comes from LibRaw, less the previews that are not in the file. A preview is given as it is stored, not turned: `orientation` tells how to, as in EXIF. One in JPEG (`"format": "jpeg"`) leaves as it is for a JPEG decoder, `libjpeg_1` for instance, which the page names in `with`; those without compression are decoded here, LibRaw developing the 16-bit linear ones of some Canon cameras.
+
+Checked on eight cameras and `RAW/previews.dng` against the previews found by a TIFF reader written for it and decoded by Pillow: the same bytes for those without compression, but for the 16-bit one, and at most 5 % of the pixels off by more than 8 levels in the JPEG ones, whose colours the two decoders interpolate apart. LibRaw's codes for JPEG XL previews are listed, and not decoded.
+
+The filter tells it to the page in the member `contents` of the JSON text it sets as `Metadata` (`meta_json.h`): `contents()` of the universal tags returns it as a list, and `item="3"` or `select(3)` chooses. Items are counted from 1. The argument of the filter is `item`; without it, or with 0, the output is what it always was. One that the file does not have gives no picture, and `"item": 0` in the text. It takes the full solver 1.0.14 and the universal tags 1.0.13, or later ones.
+
 ## Requirements
 
 [CMake](https://cmake.org/) is used as a build system. To install it, follow
